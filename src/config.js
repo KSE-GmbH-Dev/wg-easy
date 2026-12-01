@@ -28,6 +28,9 @@ iptables -t nat -A POSTROUTING -s ${module.exports.WG_DEFAULT_ADDRESS.replace('x
 iptables -A INPUT -p udp -m udp --dport ${module.exports.WG_PORT} -j ACCEPT;
 iptables -A FORWARD -i wg0 -j ACCEPT;
 iptables -A FORWARD -o wg0 -j ACCEPT;
+iptables -N WG_EASY_ACL || true;
+iptables -A WG_EASY_ACL -j DROP;
+iptables -I FORWARD 1 -i wg0 -o wg0 -j WG_EASY_ACL;
 `.split('\n').join(' ');
 
 module.exports.WG_PRE_DOWN = process.env.WG_PRE_DOWN || '';
@@ -37,6 +40,10 @@ iptables -t nat -D POSTROUTING -s ${module.exports.WG_DEFAULT_ADDRESS.replace('x
 iptables -D INPUT -p udp -m udp --dport ${module.exports.WG_PORT} -j ACCEPT;
 iptables -D FORWARD -i wg0 -j ACCEPT;
 iptables -D FORWARD -o wg0 -j ACCEPT;
+iptables -D FORWARD -i wg0 -o wg0 -j WG_EASY_ACL || true;
+iptables -F WG_EASY_ACL || true;
+iptables -X WG_EASY_ACL || true;
+iptables -D FORWARD -i wg0 -o wg0 -m comment --comment WG_EASY_ACL_FAILSAFE -j DROP || true;
 `.split('\n').join(' ');
 module.exports.LANG = process.env.LANG || 'en';
 module.exports.UI_TRAFFIC_STATS = process.env.UI_TRAFFIC_STATS || 'false';

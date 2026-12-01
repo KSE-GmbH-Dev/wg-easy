@@ -26,6 +26,37 @@ const {
   WG_POST_DOWN,
 } = require('../config');
 
+const ROLES = ['client', 'backend', 'debug'];
+const TARGET_ROLES = ['backend', 'debug'];
+const ACCESS_MODES = ['all', 'restricted'];
+const DEFAULT_ROLE = 'client';
+const DEFAULT_ACCESS = 'restricted';
+const ACL_CHAIN = 'WG_EASY_ACL';
+const ACL_FAILSAFE_RULE = `-i wg0 -o wg0 -m comment --comment ${ACL_CHAIN}_FAILSAFE -j DROP`;
+
+const normalizeRole = (role) => {
+  if (role === undefined || role === null || role === '') return DEFAULT_ROLE;
+  if (!ROLES.includes(role)) {
+    throw new ServerError(`Invalid role: ${role}. Allowed: ${ROLES.join(', ')}`, 400);
+  }
+  return role;
+};
+
+const normalizeAccess = (access) => {
+  if (access === undefined || access === null || access === '') return DEFAULT_ACCESS;
+  if (!ACCESS_MODES.includes(access)) {
+    throw new ServerError(`Invalid access: ${access}. Allowed: ${ACCESS_MODES.join(', ')}`, 400);
+  }
+  return access;
+};
+
+// Strict IPv4 check (Util.isValidIPv4 uses parseInt and accepts trailing garbage).
+const IPV4_STRICT = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
+const isStrictIPv4 = (value) => typeof value === 'string' && IPV4_STRICT.test(value);
+
+const roleOf = (client) => (ROLES.includes(client.role) ? client.role : DEFAULT_ROLE);
+const accessOf = (client) => (ACCESS_MODES.includes(client.access) ? client.access : DEFAULT_ACCESS);
+
 module.exports = class WireGuard {
 
   async __buildConfig() {
@@ -111,6 +142,7 @@ PostDown = ${WG_POST_DOWN}
       result += `
 
 # Client: ${client.name} (${clientId})
+# Role: ${roleOf(client)}, Access: ${accessOf(client)}
 [Peer]
 PublicKey = ${client.publicKey}
 ${client.preSharedKey ? `PresharedKey = ${client.preSharedKey}\n` : ''
@@ -131,6 +163,93 @@ ${client.preSharedKey ? `PresharedKey = ${client.preSharedKey}\n` : ''
     debug('Config syncing...');
     await Util.exec('wg syncconf wg0 <(wg-quick strip wg0)');
     debug('Config synced.');
+    await this.__applyFirewall(await this.__configPromise);
+  }
+
+  /**
+   * Builds the iptables-restore payload for the client isolation chain.
+   * Only traffic between two VPN peers (-i wg0 -o wg0) is jumped into this chain.
+   */
+  __buildFirewallRules(config) {
+    const clients = Object.values(config.clients)
+      .filter((client) => {
+        if (!client.enabled) return false;
+        if (!isStrictIPv4(client.address)) {
+          debug(`Skipping client with invalid address in firewall rules: ${client.id}`);
+          return false;
+        }
+        return true;
+      });
+
+    const targets = clients.filter((client) => TARGET_ROLES.includes(roleOf(client)));
+
+    const rules = [
+      '*filter',
+      `:${ACL_CHAIN} - [0:0]`,
+      `-A ${ACL_CHAIN} -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT`,
+    ];
+
+    for (const client of clients) {
+      if (accessOf(client) === 'all') {
+        rules.push(`-A ${ACL_CHAIN} -s ${client.address}/32 -j ACCEPT`);
+        continue;
+      }
+      for (const target of targets) {
+        if (target.address === client.address) continue;
+        rules.push(`-A ${ACL_CHAIN} -s ${client.address}/32 -d ${target.address}/32 -j ACCEPT`);
+      }
+    }
+
+    rules.push(`-A ${ACL_CHAIN} -j DROP`, 'COMMIT', '');
+    return rules.join('\n');
+  }
+
+  /**
+   * Applies the client isolation rules. Fails closed:
+   * - The chain always ends in DROP before the FORWARD jump is inserted, so an
+   *   empty chain never lets traffic fall through to the generic wg0 ACCEPT rules.
+   * - iptables-restore is atomic: on failure the previous ruleset stays active.
+   * - If any step fails, a failsafe DROP for wg0 -> wg0 is inserted at the top of
+   *   FORWARD. It is removed again by the next successful run.
+   */
+  async __applyFirewall(config) {
+    debug('Firewall applying...');
+    const rules = this.__buildFirewallRules(config);
+    try {
+      // Create chain if missing; if it has no rules, make it drop everything.
+      await Util.exec(`iptables -N ${ACL_CHAIN} 2>/dev/null || true`);
+      await Util.exec(`iptables -S ${ACL_CHAIN} | grep -q -- '^-A ${ACL_CHAIN} ' || iptables -A ${ACL_CHAIN} -j DROP`);
+      await Util.exec(`iptables -C FORWARD -i wg0 -o wg0 -j ${ACL_CHAIN} 2>/dev/null || iptables -I FORWARD 1 -i wg0 -o wg0 -j ${ACL_CHAIN}`);
+      await Util.exec(`iptables-restore --noflush <<'WG_EASY_ACL_EOF'\n${rules}WG_EASY_ACL_EOF`, {
+        log: `iptables-restore --noflush (${ACL_CHAIN})`,
+      });
+    } catch (err) {
+      debug(`Firewall apply failed, enabling failsafe DROP: ${err.message}`);
+      await Util.exec(`iptables -C FORWARD ${ACL_FAILSAFE_RULE} 2>/dev/null || iptables -I FORWARD 1 ${ACL_FAILSAFE_RULE}`)
+        .catch((failsafeErr) => {
+          // eslint-disable-next-line no-console
+          console.error(`CRITICAL: could not install failsafe DROP rule, VPN peers may be able to reach each other: ${failsafeErr.message}`);
+        });
+      throw new ServerError(`Firewall rules could not be applied (peer-to-peer traffic is blocked): ${err.message}`, 500);
+    }
+    // Success: remove a failsafe rule left over from an earlier failure.
+    await Util.exec(`while iptables -D FORWARD ${ACL_FAILSAFE_RULE} 2>/dev/null; do :; done`);
+    debug('Firewall applied.');
+  }
+
+  /**
+   * Drops tracked connections from/to the given VPN addresses, so that
+   * connections established under previous firewall rules cannot continue
+   * (ESTABLISHED,RELATED is always accepted in the ACL chain).
+   * Must be called after the new rules were applied.
+   */
+  async __flushConntrack(addresses) {
+    const unique = [...new Set(addresses)].filter(isStrictIPv4);
+    for (const address of unique) {
+      // conntrack exits with 1 if no entry matched -> ignore.
+      await Util.exec(`conntrack -D -s ${address} >/dev/null 2>&1 || true; conntrack -D -d ${address} >/dev/null 2>&1 || true`)
+        .catch((err) => debug(`Conntrack flush failed for ${address}: ${err.message}`));
+    }
   }
 
   async getClients() {
@@ -144,6 +263,8 @@ ${client.preSharedKey ? `PresharedKey = ${client.preSharedKey}\n` : ''
       createdAt: new Date(client.createdAt),
       updatedAt: new Date(client.updatedAt),
       allowedIPs: client.allowedIPs,
+      role: roleOf(client),
+      access: accessOf(client),
       downloadableConfig: 'privateKey' in client,
       persistentKeepalive: null,
       latestHandshakeAt: null,
@@ -192,6 +313,9 @@ ${client.preSharedKey ? `PresharedKey = ${client.preSharedKey}\n` : ''
       throw new ServerError(`Client Not Found: ${clientId}`, 404);
     }
 
+    if (client.role === undefined) client.role = roleOf(client);
+    if (client.access === undefined) client.access = accessOf(client);
+
     return client;
   }
 
@@ -206,6 +330,8 @@ ${client.preSharedKey ? `PresharedKey = ${client.preSharedKey}\n` : ''
     if (!client) {
       throw new ServerError(`Client Not Found: ${name}`, 404);
     }
+    if (client.role === undefined) client.role = roleOf(client);
+    if (client.access === undefined) client.access = accessOf(client);
     return client;
   }
 
@@ -236,10 +362,13 @@ Endpoint = ${WG_HOST}:${WG_CONFIG_PORT}`;
     });
   }
 
-  async createClient({ name }) {
+  async createClient({ name, role, access }) {
     if (!name) {
       throw new Error('Missing: Name');
     }
+
+    const clientRole = normalizeRole(role);
+    const clientAccess = normalizeAccess(access);
 
     const config = await this.getConfig();
 
@@ -275,6 +404,8 @@ Endpoint = ${WG_HOST}:${WG_CONFIG_PORT}`;
       privateKey,
       publicKey,
       preSharedKey,
+      role: clientRole,
+      access: clientAccess,
 
       createdAt: new Date(),
       updatedAt: new Date(),
@@ -289,16 +420,21 @@ Endpoint = ${WG_HOST}:${WG_CONFIG_PORT}`;
     return client;
   }
 
-  async createClientWithAddress({ name, address, uniqueName }) {
+  async createClientWithAddress({
+    name, address, uniqueName, role, access,
+  }) {
     if (!name) {
       throw new Error('Missing: Name');
     }
+
+    const clientRole = normalizeRole(role);
+    const clientAccess = normalizeAccess(access);
 
     if (!address) {
       throw new Error('Missing: Address');
     }
 
-    if (!Util.isValidIPv4(address)) {
+    if (!isStrictIPv4(address)) {
       throw new Error(`Invalid IPv4 address: ${address}`);
     }
 
@@ -338,6 +474,8 @@ Endpoint = ${WG_HOST}:${WG_CONFIG_PORT}`;
       privateKey,
       publicKey,
       preSharedKey,
+      role: clientRole,
+      access: clientAccess,
 
       createdAt: new Date(),
       updatedAt: new Date(),
@@ -357,9 +495,11 @@ Endpoint = ${WG_HOST}:${WG_CONFIG_PORT}`;
   async deleteClient({ clientId }) {
     const config = await this.getConfig();
 
-    if (config.clients[clientId]) {
+    const client = config.clients[clientId];
+    if (client) {
       delete config.clients[clientId];
       await this.saveConfig();
+      await this.__flushConntrack([client.address]);
     }
   }
 
@@ -379,6 +519,7 @@ Endpoint = ${WG_HOST}:${WG_CONFIG_PORT}`;
     client.updatedAt = new Date();
 
     await this.saveConfig();
+    await this.__flushConntrack([client.address]);
   }
 
   async updateClientName({ clientId, name }) {
@@ -393,14 +534,42 @@ Endpoint = ${WG_HOST}:${WG_CONFIG_PORT}`;
   async updateClientAddress({ clientId, address }) {
     const client = await this.getClient({ clientId });
 
-    if (!Util.isValidIPv4(address)) {
+    if (!isStrictIPv4(address)) {
       throw new ServerError(`Invalid Address: ${address}`, 400);
     }
 
+    const oldAddress = client.address;
     client.address = address;
     client.updatedAt = new Date();
 
     await this.saveConfig();
+    await this.__flushConntrack([oldAddress, address]);
+  }
+
+  async updateClientRole({ clientId, role }) {
+    const client = await this.getClient({ clientId });
+
+    if (role === undefined || role === null || role === '') {
+      throw new ServerError('Missing: role', 400);
+    }
+    client.role = normalizeRole(role);
+    client.updatedAt = new Date();
+
+    await this.saveConfig();
+    await this.__flushConntrack([client.address]);
+  }
+
+  async updateClientAccess({ clientId, access }) {
+    const client = await this.getClient({ clientId });
+
+    if (access === undefined || access === null || access === '') {
+      throw new ServerError('Missing: access', 400);
+    }
+    client.access = normalizeAccess(access);
+    client.updatedAt = new Date();
+
+    await this.saveConfig();
+    await this.__flushConntrack([client.address]);
   }
 
   async __reloadConfig() {
@@ -411,8 +580,16 @@ Endpoint = ${WG_HOST}:${WG_CONFIG_PORT}`;
   async restoreConfiguration(config) {
     debug('Starting configuration restore process.');
     const _config = JSON.parse(config);
+    const oldConfig = this.__configPromise
+      ? await this.__configPromise.catch(() => null)
+      : null;
+    const addresses = [
+      ...Object.values((oldConfig && oldConfig.clients) || {}),
+      ...Object.values(_config.clients || {}),
+    ].map((client) => client.address);
     await this.__saveConfig(_config);
     await this.__reloadConfig();
+    await this.__flushConntrack(addresses);
     debug('Configuration restore process completed.');
   }
 

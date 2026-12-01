@@ -215,6 +215,19 @@
                             </svg>
                           </span>
                         </span>
+                        <!-- Role / Access badges -->
+                        <span v-if="client.role === 'backend' || client.role === 'debug'"
+                          class="inline-block align-middle ml-1 px-1.5 rounded text-[10px] leading-4 font-medium bg-blue-100 text-blue-700 dark:bg-blue-900 dark:text-blue-200">
+                          {{ client.role === 'debug' ? $t('roleDebug') : $t('roleBackend') }}
+                        </span>
+                        <span v-if="client.access"
+                          :title="client.access === 'all' ? $t('accessAllTitle') : $t('accessRestrictedTitle')"
+                          :class="client.access === 'all'
+                            ? 'bg-amber-100 text-amber-700 dark:bg-amber-900 dark:text-amber-200'
+                            : 'bg-gray-100 text-gray-600 dark:bg-neutral-700 dark:text-neutral-300'"
+                          class="inline-block align-middle ml-1 px-1.5 rounded text-[10px] leading-4 font-medium">
+                          {{ client.access === 'all' ? $t('accessAll') : $t('accessRestricted') }}
+                        </span>
                         <!-- Inline Transfer TX -->
                         <span v-if="!uiTrafficStats && client.transferTx" class="whitespace-nowrap" :title="$t('totalDownload') + bytes(client.transferTx)">
                           ·

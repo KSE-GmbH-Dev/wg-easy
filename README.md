@@ -116,6 +116,35 @@ These options can be configured by setting environment variables using `-e KEY="
 
 > If you change `WG_PORT`, make sure to also change the exposed port.
 
+## Client isolation
+
+Peer-to-peer traffic inside the VPN (`wg0 → wg0`) is filtered on the server by the iptables chain `WG_EASY_ACL`. The chain is rebuilt automatically on startup, on every client change, and after a restore. Each client has two fields:
+
+| Field    | Values                           | Default      | Meaning                                                                                              |
+| -------- | -------------------------------- | ------------ | ---------------------------------------------------------------------------------------------------- |
+| `role`   | `client`, `backend`, `debug`     | `client`     | `backend` and `debug` peers can be reached by restricted clients. Both tags are treated the same.     |
+| `access` | `all`, `restricted`              | `restricted` | `all`: may open connections to every peer. `restricted`: may only open connections to `backend`/`debug` peers. |
+
+Replies to existing connections are always allowed. So a `backend` with `access: restricted` can answer clients but cannot open connections to them. Traffic to the server itself and to the internet is not affected.
+
+> **Migration:** Existing clients without these fields are treated as `role: client, access: restricted`. After updating, tag your backend/debug systems and set `access: all` where needed.
+
+API:
+
+```
+POST /api/wireguard/client                    { "name": "...", "address": "10.8.0.10", "role": "backend", "access": "all" }
+PUT  /api/wireguard/client/:clientId/role     { "role": "backend" }
+PUT  /api/wireguard/client/:clientId/access   { "access": "all" }
+```
+
+`GET /api/wireguard/client` returns `role` and `access` for every client.
+
+The firewall fails closed: until the rules are applied, and whenever applying them fails, peer-to-peer traffic is dropped (failsafe rule `WG_EASY_ACL_FAILSAFE`). The API call then returns an error.
+
+> If you override `WG_POST_UP`, add `iptables -N WG_EASY_ACL || true; iptables -A WG_EASY_ACL -j DROP; iptables -I FORWARD 1 -i wg0 -o wg0 -j WG_EASY_ACL;` so peers are isolated from the moment the interface comes up.
+>
+> If you override `WG_POST_DOWN`, add `iptables -D FORWARD -i wg0 -o wg0 -j WG_EASY_ACL; iptables -F WG_EASY_ACL; iptables -X WG_EASY_ACL; iptables -D FORWARD -i wg0 -o wg0 -m comment --comment WG_EASY_ACL_FAILSAFE -j DROP` so the chains are cleaned up.
+
 ## Updating
 
 To update to the latest version, simply run:

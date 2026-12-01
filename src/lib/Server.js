@@ -202,16 +202,20 @@ module.exports = class Server {
         return config;
       }))
       .post('/api/wireguard/client', defineEventHandler(async (event) => {
-        const { name, address, uniqueName } = await readBody(event);
+        const {
+          name, address, uniqueName, role, access,
+        } = await readBody(event);
         let client;
         if (name && !address && uniqueName == null) {
-          client = await WireGuard.createClient({ name });
+          client = await WireGuard.createClient({ name, role, access });
         }
         else if (name && (address || uniqueName != null)) {
           client = await WireGuard.createClientWithAddress({
             name,
             address,
             uniqueName,
+            role,
+            access,
           });
         } else {
           throw new Error('Invalid request body');
@@ -258,6 +262,24 @@ module.exports = class Server {
         }
         const { address } = await readBody(event);
         await WireGuard.updateClientAddress({ clientId, address });
+        return { success: true };
+      }))
+      .put('/api/wireguard/client/:clientId/role', defineEventHandler(async (event) => {
+        const clientId = getRouterParam(event, 'clientId');
+        if (clientId === '__proto__' || clientId === 'constructor' || clientId === 'prototype') {
+          throw createError({ status: 403 });
+        }
+        const { role } = await readBody(event);
+        await WireGuard.updateClientRole({ clientId, role });
+        return { success: true };
+      }))
+      .put('/api/wireguard/client/:clientId/access', defineEventHandler(async (event) => {
+        const clientId = getRouterParam(event, 'clientId');
+        if (clientId === '__proto__' || clientId === 'constructor' || clientId === 'prototype') {
+          throw createError({ status: 403 });
+        }
+        const { access } = await readBody(event);
+        await WireGuard.updateClientAccess({ clientId, access });
         return { success: true };
       }));
 
